@@ -66,7 +66,7 @@ _mirrors_cache: tuple[float, list[str]] | None = None
 # Libgen mirrors used as a fallback after scihub-cli, via doi-fetcher.
 # Mirrors auto-rotate: the last working mirror is preferred for an hour,
 # and mirrors that fail are blacklisted for five minutes before retrying.
-LIBGEN_MIRRORS = ("li", "is", "rs", "st", "bz")
+LIBGEN_MIRRORS = ("li", "is", "rs", "st", "bz", "ad", "cv", "so", "vc")
 LIBGEN_PREFERRED_TTL = 3600
 LIBGEN_FAILURE_COOLDOWN = 300
 _libgen_lock = threading.Lock()
