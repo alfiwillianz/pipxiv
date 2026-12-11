@@ -13,7 +13,8 @@ from urllib.request import Request, urlopen
 
 import discord
 
-from bot.modules.arxiv import ABSTRACT_LIMIT, generate_tldr
+from bot.modules.arxiv import ABSTRACT_LIMIT
+from bot.tldr import generate_tldr
 from bot.utils import DeletableView, RetryView, render_math
 
 
@@ -129,7 +130,7 @@ class CrossrefModule:
         try:
             work = await asyncio.to_thread(fetch_work, doi)
             try:
-                tldr = await asyncio.to_thread(generate_tldr, work.abstract)
+                tldr = await asyncio.to_thread(generate_tldr, work.abstract, title=work.title)
             except Exception:
                 LOGGER.exception("Failed to generate TLDR for DOI %s", doi)
                 tldr = None

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from bot.modules.arxiv import LLM_TIMEOUT, extract_arxiv_id, generate_tldr, paper_message_content, parse_api_response
+from bot.tldr import build_rag_context, chunk_document, extract_pdf_text, retrieve_rag_chunks
 from bot.modules.crossref import extract_doi, parse_crossref_response, work_message_content
 from bot.modules.elsevier import extract_elsevier_doi, extract_elsevier_pii, parse_elsevier_response
 from bot.modules.ieee import (
@@ -79,22 +80,86 @@ class ArxivTests(unittest.TestCase):
         self.assertEqual(paper.categories, ("cs.LG", "cs.CL"))
         self.assertEqual(paper.abs_url, "https://arxiv.org/abs/2401.12345v2")
 
-    @patch("bot.modules.arxiv.urlopen")
+    @patch.dict(
+        "bot.tldr.os.environ",
+        {"TLDR_LLM_BASE_URL": "http://llama.test:8080/v1/chat/completions", "TLDR_LLM_MODEL": "lfm3-1.7b"},
+        clear=False,
+    )
+    @patch("bot.tldr.urlopen")
     def test_generates_tldr_from_router_response(self, mock_urlopen):
         response = unittest.mock.Mock()
         response.__enter__ = lambda value: response
         response.__exit__ = unittest.mock.Mock(return_value=False)
-        response.read.return_value = b'{"choices":[{"message":{"content":"A concise summary."}}]}'
+        response.read.return_value = (
+            b'{"choices":[{"message":{"content":"<think>plan</think>'
+            b'Problem: Existing models are slow.\\n'
+            b'Method: We introduce a compact router.\\n'
+            b'Key Result: Achieves 1.8x speedup with 99% accuracy."}}]}'
+        )
         mock_urlopen.return_value = response
 
-        self.assertEqual(generate_tldr("The abstract describes a method."), "A concise summary.")
-        payload = mock_urlopen.call_args.args[0].data
+        self.assertEqual(
+            generate_tldr("The abstract describes a method."),
+            "**Problem:** Existing models are slow.\n"
+            "**Method:** We introduce a compact router.\n"
+            "**Key Result:** Achieves 1.8x speedup with 99% accuracy.",
+        )
+        request = mock_urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, "http://llama.test:8080/v1/chat/completions")
+        payload = request.data
+        self.assertIn(b'"model": "lfm3-1.7b"', payload)
         self.assertIn(b'"temperature": 0.1', payload)
         self.assertIn(b'"stream": false', payload)
+        self.assertIn(b'"enable_thinking": false', payload)
         self.assertEqual(mock_urlopen.call_args.kwargs["timeout"], LLM_TIMEOUT)
 
     def test_skips_tldr_for_empty_abstract(self):
         self.assertIsNone(generate_tldr(""))
+
+    def test_rag_chunking_and_bm25_retrieval_covers_all_facets(self):
+        paper_text = (
+            "1. Introduction\n"
+            + "Existing sparse models face a major bottleneck and memory limitation in prior work on edge hardware. " * 6
+            + "\n2. Methodology\n"
+            + "We propose a novel lightweight routing algorithm and framework architecture design for layer lookahead. " * 6
+            + "\n3. Experiments and Results\n"
+            + "Benchmark evaluation results show 1.84x speedup and higher accuracy that outperforms all baselines. " * 6
+            + "\n4. Related Background\n"
+            + "Historical surveys discuss general matrix algebra and classical numerical optimization topics. " * 6
+            + "\n5. Conclusion\n"
+            + "Our final finding confirms strong latency reduction and practical deployment benefits. " * 6
+        )
+        chunks = chunk_document(paper_text, chunk_words=60, overlap_words=10)
+        sections = {chunk.section for chunk in chunks}
+        self.assertTrue({"introduction", "method", "results", "conclusion"}.issubset(sections))
+
+        retrieved = retrieve_rag_chunks(chunks, top_k=3, max_chars=4000)
+        self.assertEqual(len(retrieved), 3)
+        retrieved_sections = {chunk.section for chunk in retrieved}
+        self.assertIn("introduction", retrieved_sections)
+        self.assertIn("method", retrieved_sections)
+        self.assertTrue(retrieved_sections & {"results", "conclusion"})
+
+    @patch("bot.tldr.extract_pdf_text")
+    def test_build_rag_context_includes_pdf_excerpts_and_falls_back_on_error(self, mock_extract):
+        mock_extract.return_value = (
+            "1. Introduction\n"
+            + "Prior methods suffer from severe memory bottlenecks and high latency limitations. " * 5
+            + "\n2. Method\n"
+            + "We propose a lookahead prefetch algorithm and compact routing architecture. " * 5
+        )
+        ctx = build_rag_context("Short abstract.", pdf=b"%PDF-1.4 fake", title="DynRoute")
+        self.assertIn("[Title]\nDynRoute", ctx)
+        self.assertIn("[Abstract]\nShort abstract.", ctx)
+        self.assertIn("[Excerpt 1 — Introduction]", ctx)
+
+        mock_extract.side_effect = ValueError("corrupt pdf")
+        fallback_ctx = build_rag_context("Short abstract.", pdf=b"not-a-pdf", title="DynRoute")
+        self.assertIn("[Abstract]\nShort abstract.", fallback_ctx)
+        self.assertNotIn("[Excerpt 1", fallback_ctx)
+
+    def test_extract_pdf_text_handles_empty_bytes(self):
+        self.assertEqual(extract_pdf_text(b""), "")
 
     def test_renders_inline_latex_as_unicode_without_rewriting_prose(self):
         rendered = render_math(r"The bound is $k \geq \log^2 n$.")

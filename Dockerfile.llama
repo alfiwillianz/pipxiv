@@ -1,0 +1,23 @@
+FROM ubuntu:24.04
+
+ARG LLAMA_TAG=b12977
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LLAMA_CACHE=/cache \
+    LD_LIBRARY_PATH=/opt/llama \
+    PATH="/opt/llama:${PATH}"
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        libgomp1 \
+        libvulkan1 \
+        mesa-vulkan-drivers \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/llama /cache \
+    && curl -fsSL "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-bin-ubuntu-vulkan-x64.tar.gz" \
+        | tar -xz --strip-components=1 -C /opt/llama
+
+EXPOSE 8080
+ENTRYPOINT ["llama-server"]

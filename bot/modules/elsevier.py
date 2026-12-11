@@ -14,7 +14,8 @@ import urllib.error
 
 import discord
 
-from bot.modules.arxiv import ABSTRACT_LIMIT, generate_tldr
+from bot.modules.arxiv import ABSTRACT_LIMIT
+from bot.tldr import generate_tldr
 from bot.modules.crossref import DOI_URL_RE, extract_doi
 from bot.utils import DeletableView, RetryView, render_math
 
@@ -171,7 +172,7 @@ class ElsevierModule:
         try:
             work = await asyncio.to_thread(fetch_work, doi or pii, "doi" if doi else "pii")
             try:
-                tldr = await asyncio.to_thread(generate_tldr, work.abstract)
+                tldr = await asyncio.to_thread(generate_tldr, work.abstract, title=work.title)
             except Exception:
                 LOGGER.exception("Failed to generate TLDR for Elsevier reference %s", doi or pii)
                 tldr = None

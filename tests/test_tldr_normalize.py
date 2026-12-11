@@ -23,6 +23,23 @@ CASES = {
         "A short tldr sentence. If you'd like, I can help more.",
         "A short tldr sentence.",
     ),
+    "structured_three_line": (
+        "Problem: Memory bottlenecks slow MoE inference.\n"
+        "Method: Lookahead routing prefetches experts.\n"
+        "Key Result: Achieves 1.84x speedup on Mixtral.",
+        "**Problem:** Memory bottlenecks slow MoE inference.\n"
+        "**Method:** Lookahead routing prefetches experts.\n"
+        "**Key Result:** Achieves 1.84x speedup on Mixtral.",
+    ),
+    "think_tags_stripped": (
+        "<think>Let me analyze this paper...</think>\n"
+        "Problem: Slow prefill.\nMethod: Use Vulkan.\nKey Result: 7.4x faster prefill.",
+        "**Problem:** Slow prefill.\n**Method:** Use Vulkan.\n**Key Result:** 7.4x faster prefill.",
+    ),
+    "line_prefix_structured": (
+        "Line 1: Problem: Slow inference.\nLine 2: Method: Use Vulkan.\nLine 3: Key Result: 7.4x faster prefill.",
+        "**Problem:** Slow inference.\n**Method:** Use Vulkan.\n**Key Result:** 7.4x faster prefill.",
+    ),
     "empty": ("", None),
     "whitespace_only": ("   \n  ", None),
 }

@@ -1,12 +1,43 @@
 services:
+  llama:
+    build:
+      context: .
+      dockerfile: Dockerfile.llama
+    restart: unless-stopped
+    devices:
+      - /dev/dri/renderD128:/dev/dri/renderD128
+    environment:
+      LLAMA_CACHE: /cache
+      LLAMA_ARG_HF_REPO: ${LLAMA_HF_REPO:-LiquidAI/LFM3-1.7B-GGUF:Q4_K_M}
+      LLAMA_ARG_HOST: 0.0.0.0
+      LLAMA_ARG_PORT: "8080"
+      LLAMA_ARG_CTX_SIZE: "4096"
+      LLAMA_ARG_N_GPU_LAYERS: ${LLAMA_N_GPU_LAYERS:-99}
+      LLAMA_ARG_REASONING_BUDGET: "0"
+      LLAMA_ARG_THREADS: "4"
+    volumes:
+      - llama_cache:/cache
+    networks:
+      - default
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
   pipxiv:
     build: .
     restart: unless-stopped
+    depends_on:
+      - llama
     env_file:
       - path: .env
         required: false
     environment:
       PIPXIV_CACHE_DIR: /app/data/cache
+      TLDR_LLM_BASE_URL: ${TLDR_LLM_BASE_URL:-http://llama:8080/v1/chat/completions}
+      TLDR_LLM_MODEL: ${TLDR_LLM_MODEL:-lfm3-1.7b}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     init: true
@@ -15,3 +46,4 @@ services:
 
 volumes:
   pipxiv_data:
+  llama_cache:

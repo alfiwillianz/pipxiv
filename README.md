@@ -37,9 +37,9 @@ mamba activate bot
 python -m bot
 ```
 
-The embed currently includes the title, abstract, authors, publication date, and arXiv source categories. TLDR generation is intentionally not included until an LLM endpoint is configured. The **Open paper** button is a native Discord link button. The **Delete** button can be used only by the person who posted the original link or a member with `Manage Messages`.
+The embed includes the title, abstract, authors, publication date, and a 3-line structured TLDR (`Problem` / `Method` / `Key Result`). When a PDF is available (arXiv and IEEE), `bot/tldr.py` extracts text with `pypdf`, chunks it with section awareness, retrieves top excerpts via BM25 across Problem/Method/Results facets, and sends them to the local **LFM3-1.7B** `llama-server` sidecar (Vulkan-accelerated via `/dev/dri/renderD128`, with `LLAMA_N_GPU_LAYERS=0` for CPU fallback). Papers without a PDF (Elsevier, Crossref, or failed PDF fetches) fall back to the abstract. The **Open** button is a native Discord link button. The **Delete** button can be used only by the person who posted the original link or a member with `Manage Messages`.
 
-Paper PDFs are cached under `PIPXIV_CACHE_DIR` and deleted after 14 days. The IEEE HTTP fallback can use `IEEE_PDF_COOKIE` with a current browser Cookie header, but the cookie is temporary and must be kept out of git. PDF attachment is skipped if the source rejects the request.
+Paper PDFs are cached under `PIPXIV_CACHE_DIR` and deleted after 14 days. PDF attachment is skipped if the source rejects the request or exceeds Discord's upload limit.
 
 ## Adding a module
 

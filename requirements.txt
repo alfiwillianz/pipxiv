@@ -1,3 +1,4 @@
 discord.py>=2.4,<3
 playwright>=1.50,<2
+pypdf>=5,<7
 unicodeitplus>=0.3,<1

@@ -15,7 +15,8 @@ from urllib.request import Request, urlopen
 
 import discord
 
-from bot.modules.arxiv import ABSTRACT_LIMIT, generate_tldr
+from bot.modules.arxiv import ABSTRACT_LIMIT
+from bot.tldr import generate_tldr
 from bot.utils import DeletableView, RetryView, render_math
 
 
@@ -200,7 +201,9 @@ class IEEEModule:
                 article = await asyncio.to_thread(fetch_article, article_number)
                 await asyncio.to_thread(_save_cached_paper, article, None)
             try:
-                tldr = await asyncio.to_thread(generate_tldr, article.abstract)
+                tldr = await asyncio.to_thread(
+                    generate_tldr, article.abstract, title=article.title
+                )
             except Exception:
                 LOGGER.exception("Failed to generate TLDR for IEEE article %s", article_number)
                 tldr = None

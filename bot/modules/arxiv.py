@@ -14,16 +14,19 @@ import time
 import urllib.error
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from datetime import datetime
 from urllib.request import Request, urlopen
 
 import discord
 
+from bot.tldr import LLM_TIMEOUT, _normalize_tldr, generate_tldr
 from bot.utils import (
     DISCORD_MAX_UPLOAD_BYTES,
     DeletableView,
     RetryView,
+    guard_discord_upload,
     render_math,
 )
 
@@ -36,21 +39,6 @@ ARXIV_URL_RE = re.compile(
 ARXIV_ID_RE = re.compile(
     r"(?:\d{4}\.\d{4,5}(?:v\d+)?|[a-z-]+(?:\.[A-Z]{2})?/\d{7}(?:v\d+)?)",
     re.IGNORECASE,
-)
-LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "http://host.docker.internal:20128/v1").rstrip("/")
-LLM_URL = (
-    LLM_BASE_URL
-    if LLM_BASE_URL.endswith("/chat/completions")
-    else LLM_BASE_URL + "/chat/completions"
-)
-LLM_MODEL = os.environ.get("LLM_MODEL", "cx/gpt-6-luna")
-LLM_API_KEY = os.environ.get("LLM_API_KEY", "sk-7a1855903ad8e97c-krzh20-f0e15aa5")
-LLM_TIMEOUT = float(os.environ.get("LLM_TIMEOUT", "120"))
-LLM_TEMPERATURE = 0.1
-# Some endpoints sit behind Cloudflare, which 403s the default urllib UA.
-LLM_USER_AGENT = os.environ.get(
-    "LLM_USER_AGENT",
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
 )
 ABSTRACT_LIMIT = 3500
 PAPER_CACHE_TTL = timedelta(days=14)
@@ -244,108 +232,15 @@ def fetch_paper(arxiv_id: str, attempts: int = 3) -> Paper:
     raise AssertionError("unreachable")
 
 
-def _looks_like_meta_commentary(text: str) -> bool:
-    """True when the model critiqued the input instead of summarizing it.
-
-    Some backends (notably the `auto-fallback` router) ignore the system
-    prompt and reply as if the abstract were a user's draft ("This reads like
-    a solid abstract...", "A few observations...", "What works well"). Those
-    replies are useless as a TLDR, so we detect and discard them.
-    """
-    lowered = text.lower()
-    markers = (
-        "this reads like", "this looks like", "this is a strong", "this is a solid",
-        "a few observations", "what works well", "here are some", "i can help",
-        "if you're writing", "if you are writing", "if you'd like", "would you like",
-        "let me know", "in case you're", "when writing", "a couple of", "some suggestions",
-        "consider ", "reviewer or reader", "the abstract is",
-    )
-    if any(marker in lowered for marker in markers):
-        return True
-    # A pile of headings/bullets masquerading as prose is also a red flag.
-    return lowered.count("**") >= 2
-
-
-def _extractive_tldr(abstract: str, max_words: int = 35) -> str:
-    """Deterministic fallback: the abstract's first sentence, trimmed."""
-    first_sentence = re.split(r"(?<=[.!?])\s+", " ".join(abstract.split()), maxsplit=1)[0]
-    words = first_sentence.split()
-    if len(words) > max_words:
-        first_sentence = " ".join(words[:max_words]).rstrip(",;:") + "..."
-    return first_sentence[:1024]
-
-
-def _normalize_tldr(text: str, abstract: str = "") -> str | None:
-    """Coerce a model response into a single plain-text paragraph.
-
-    The LLM sometimes ignores the one-sentence instruction and returns an
-    essay with headings, bullets, or a preamble. Collapse all of that down to
-    one paragraph so the embed always shows a clean TLDR. If the model's reply
-    is meta-commentary rather than a summary, fall back to the abstract.
-    """
-    if not text:
-        return _extractive_tldr(abstract) if abstract else None
-    # Strip any code-fence backticks (handles both block and inline fences).
-    cleaned = re.sub(r"`+", "", text)
-    # Drop a leading "TLDR"/"Summary" label, with or without a colon.
-    cleaned = re.sub(r"(?i)^\s*(tl;?dr|summary|abstract)\b\s*[:\-–]?\s*", "", cleaned.strip(), count=1)
-    # Strip markdown headings, bullets, numbering, and emphasis markers.
-    cleaned = re.sub(r"(?m)^\s*#{1,6}\s*", " ", cleaned)
-    cleaned = re.sub(r"(?m)^\s*[-*•]\s+", " ", cleaned)
-    cleaned = re.sub(r"(?m)^\s*\d+[.)]\s+", " ", cleaned)
-    cleaned = cleaned.replace("**", "")
-    # Collapse every run of whitespace (including newlines) into a single space,
-    # which also merges headings/bullets into one paragraph.
-    cleaned = " ".join(cleaned.split())
-    # Cut off trailing meta-commentary the model sometimes appends.
-    for marker in (" If you'd like", " If you are writing", " If you're writing",
-                   " Let me know", " Would you like", " I can help"):
-        idx = cleaned.find(marker)
-        if idx != -1:
-            cleaned = cleaned[:idx].rstrip()
-    if not cleaned or _looks_like_meta_commentary(cleaned):
-        return _extractive_tldr(abstract) if abstract else None
-    return cleaned[:1024] or None
-
-
-def generate_tldr(abstract: str) -> str | None:
-    """Generate a short, evidence-bound summary from an abstract."""
-    if not abstract:
-        return None
-
-    payload = {
-        "model": LLM_MODEL,
-        "temperature": LLM_TEMPERATURE,
-        "stream": False,
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "You write one-line TLDRs for scientific papers. Reply with exactly one sentence "
-                    "of at most 35 words in a single paragraph. Use only facts explicitly stated in the "
-                    "abstract; do not infer results, causes, numbers, or implications. Do not include "
-                    "headings, bullet points, lists, labels like 'TLDR:', questions, advice, or any "
-                    "preamble or follow-up. Output only the sentence, nothing else."
-                ),
-            },
-            {"role": "user", "content": abstract},
-        ],
-    }
-    request = Request(
-        LLM_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": LLM_USER_AGENT,
-            **({"Authorization": f"Bearer {LLM_API_KEY}"} if LLM_API_KEY else {}),
-        },
-        method="POST",
-    )
-    with urlopen(request, timeout=LLM_TIMEOUT) as response:
-        result = json.loads(response.read())
-    content = result["choices"][0]["message"]["content"]
-    return _normalize_tldr(content, abstract)
+def fetch_pdf(pdf_url: str) -> bytes:
+    """Fetch and validate an arXiv PDF."""
+    request = Request(pdf_url, headers={"Accept": "application/pdf", "User-Agent": "ArxivEmbedBot/1.0"})
+    _throttle_arxiv_request()
+    with urlopen(request, timeout=60) as response:
+        payload = response.read()
+    if not payload.startswith(b"%PDF"):
+        raise ValueError("arXiv did not return a PDF")
+    return payload
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -428,12 +323,23 @@ class ArxivModule:
         try:
             cached = await asyncio.to_thread(_load_cached_paper, arxiv_id)
             if cached:
-                paper, _ = cached
+                paper, pdf = cached
             else:
                 paper = await asyncio.to_thread(fetch_paper, arxiv_id)
-                await asyncio.to_thread(_save_cached_paper, paper, None)
+                pdf = None
+            if pdf is None:
+                try:
+                    pdf = await asyncio.to_thread(fetch_pdf, paper.pdf_url)
+                except Exception:
+                    LOGGER.exception("Failed to fetch PDF for arXiv paper %s", arxiv_id)
+            pdf_for_tldr = pdf
+            pdf = guard_discord_upload(pdf, module="arXiv", item=arxiv_id)
+            if cached is None:
+                await asyncio.to_thread(_save_cached_paper, paper, pdf_for_tldr)
             try:
-                tldr = await asyncio.to_thread(generate_tldr, paper.summary)
+                tldr = await asyncio.to_thread(
+                    generate_tldr, paper.summary, pdf=pdf_for_tldr, title=paper.title
+                )
             except Exception:
                 LOGGER.exception("Failed to generate TLDR for arXiv link %s", arxiv_id)
                 tldr = None
@@ -444,6 +350,7 @@ class ArxivModule:
             await message.channel.send(
                 embed=paper_embed(paper, message.author, tldr),
                 view=DeletableView(paper.abs_url, message.author.id),
+                file=discord.File(BytesIO(pdf), filename=f"arxiv-{paper.arxiv_id.replace('/', '_')}.pdf") if pdf else None,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             await message.delete()
