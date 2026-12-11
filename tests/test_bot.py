@@ -8,7 +8,14 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from bot.modules.arxiv import LLM_TIMEOUT, extract_arxiv_id, generate_tldr, paper_message_content, parse_api_response
 from bot.tldr import build_rag_context, chunk_document, extract_pdf_text, retrieve_rag_chunks
-from bot.modules.crossref import extract_doi, parse_crossref_response, work_message_content
+from bot.modules.crossref import (
+    SCIHUB_FALLBACK_MIRRORS,
+    _discover_mirrors,
+    extract_doi,
+    fetch_pdf,
+    parse_crossref_response,
+    work_message_content,
+)
 from bot.modules.elsevier import extract_elsevier_doi, extract_elsevier_pii, parse_elsevier_response
 from bot.modules.ieee import (
     _load_cached_paper,
@@ -224,6 +231,146 @@ class ArxivTests(unittest.TestCase):
             work_message_content("https://doi.org/10.1038/nphys1170 lorem ipsum", work),
             "Measured measurement lorem ipsum",
         )
+
+    @patch("bot.modules.crossref.SciHubClient")
+    def test_fetches_doi_pdf_via_scihub_cli_and_caches_it(self, mock_client_class):
+        doi = "10.1038/nphys1170"
+        with tempfile.TemporaryDirectory() as cache_dir, patch.dict(
+            "bot.modules.crossref.os.environ", {"PIPXIV_CACHE_DIR": cache_dir}, clear=False
+        ):
+            staging = os.path.join(cache_dir, "doi", "_staging")
+
+            def fake_download(identifier):
+                os.makedirs(staging, exist_ok=True)
+                path = os.path.join(staging, "2009 - Measured measurement.pdf")
+                with open(path, "wb") as handle:
+                    handle.write(b"%PDF-1.4 fake")
+                return SimpleNamespace(success=True, file_path=path, error=None, source="openalex")
+
+            client = Mock()
+            client.download_paper.side_effect = fake_download
+            mock_client_class.return_value = client
+            self.assertEqual(fetch_pdf(doi), b"%PDF-1.4 fake")
+            self.assertTrue(os.path.exists(os.path.join(cache_dir, "doi", "10.1038_nphys1170.pdf")))
+
+            # A second request must be served from the cache without refetching.
+            self.assertEqual(fetch_pdf(doi), b"%PDF-1.4 fake")
+            client.download_paper.assert_called_once_with(doi)
+
+    @patch("bot.modules.crossref.SciHubClient")
+    def test_doi_pdf_failure_raises_value_error(self, mock_client_class):
+        doi = "10.1038/nphys1170"
+        with tempfile.TemporaryDirectory() as cache_dir, patch.dict(
+            "bot.modules.crossref.os.environ", {"PIPXIV_CACHE_DIR": cache_dir}, clear=False
+        ):
+            client = Mock()
+            client.download_paper.return_value = SimpleNamespace(
+                success=False, file_path=None, error="all sources failed", source=None
+            )
+            mock_client_class.return_value = client
+            with patch(
+                "bot.modules.crossref.fetch_pdf_by_doi", side_effect=LookupError("libgen down")
+            ):
+                with self.assertRaises(ValueError):
+                    fetch_pdf(doi)
+
+    @patch("bot.modules.crossref.fetch_pdf_by_doi")
+    @patch("bot.modules.crossref.SciHubClient")
+    def test_doi_pdf_falls_back_to_libgen_when_scihub_fails(self, mock_client_class, mock_libgen):
+        doi = "10.1006/viro.1998.9547"
+        with (
+            tempfile.TemporaryDirectory() as cache_dir,
+            patch.dict("bot.modules.crossref.os.environ", {"PIPXIV_CACHE_DIR": cache_dir}, clear=False),
+            patch("bot.modules.crossref._libgen_preferred", None),
+            patch("bot.modules.crossref._libgen_preferred_time", 0.0),
+            patch("bot.modules.crossref._libgen_failed", {}),
+        ):
+            client = Mock()
+            client.download_paper.return_value = SimpleNamespace(
+                success=False, file_path=None, error="all sources failed", source=None
+            )
+            mock_client_class.return_value = client
+
+            def fake_libgen(doi, output_dir, filename, mirror, fallback_mirrors, timeout):
+                self.assertEqual(mirror, "li")
+                pdf_path = os.path.join(output_dir, filename)
+                with open(pdf_path, "wb") as handle:
+                    handle.write(b"%PDF-1.4 from libgen")
+                return pdf_path
+
+            mock_libgen.side_effect = fake_libgen
+            self.assertEqual(fetch_pdf(doi), b"%PDF-1.4 from libgen")
+            self.assertTrue(
+                os.path.exists(os.path.join(cache_dir, "doi", "10.1006_viro.1998.9547.pdf"))
+            )
+
+    def test_libgen_rotation_prefers_working_and_skips_failed(self):
+        from bot.modules import crossref as crossref_module
+
+        now = time.monotonic()
+        with (
+            patch("bot.modules.crossref._libgen_preferred", "is"),
+            patch("bot.modules.crossref._libgen_preferred_time", now),
+            patch("bot.modules.crossref._libgen_failed", {"li": now}),
+        ):
+            order = crossref_module._libgen_order()
+        self.assertEqual(order[0], "is")
+        self.assertNotIn("li", order)
+        # When every mirror is inside the cooldown, the full list is used.
+        with patch("bot.modules.crossref._libgen_failed", {mirror: now for mirror in crossref_module.LIBGEN_MIRRORS}):
+            self.assertEqual(crossref_module._libgen_order(), list(crossref_module.LIBGEN_MIRRORS))
+
+    @patch("bot.modules.crossref.fetch_pdf_by_doi")
+    def test_libgen_rotation_marks_failed_and_prefers_working_mirror(self, mock_libgen):
+        from pathlib import Path
+
+        from bot.modules import crossref as crossref_module
+
+        def fake_libgen(doi, output_dir, filename, mirror, fallback_mirrors, timeout):
+            if mirror == "li":
+                raise LookupError("mirror down")
+            pdf_path = os.path.join(output_dir, filename)
+            with open(pdf_path, "wb") as handle:
+                handle.write(b"%PDF-1.4")
+            return pdf_path
+
+        mock_libgen.side_effect = fake_libgen
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("bot.modules.crossref._libgen_preferred", None),
+            patch("bot.modules.crossref._libgen_preferred_time", 0.0),
+            patch("bot.modules.crossref._libgen_failed", {}),
+        ):
+            self.assertTrue(crossref_module._fetch_from_libgen("10.1006/viro.1998.9547", Path(tmp) / "paper.pdf"))
+            self.assertEqual(crossref_module._libgen_preferred, "is")
+            self.assertIn("li", crossref_module._libgen_failed)
+
+    @patch("bot.modules.crossref.urlopen")
+    def test_discovers_scihub_mirrors_and_caches_the_list(self, mock_urlopen):
+        page = unittest.mock.Mock()
+        page.__enter__ = lambda value: page
+        page.__exit__ = unittest.mock.Mock(return_value=False)
+        page.read.return_value = (
+            b'<a href="https://sci-hub.se/">se</a> '
+            b'<a href="https://sci-hub.zzz/new">zzz</a>'
+        )
+        mock_urlopen.return_value = page
+        with patch("bot.modules.crossref._mirrors_cache", None):
+            mirrors = _discover_mirrors()
+            # Fallback seeds are always present, and discovered domains are merged.
+            self.assertIn("https://sci-hub.se", mirrors)
+            self.assertIn("https://sci-hub.zzz", mirrors)
+            self.assertEqual(len(mirrors), len(set(mirrors)))
+            # A second call is served from the cache without another fetch.
+            _discover_mirrors()
+            mock_urlopen.assert_called_once()
+
+    @patch("bot.modules.crossref.urlopen")
+    def test_mirror_discovery_falls_back_to_seed_list(self, mock_urlopen):
+        mock_urlopen.side_effect = OSError("network down")
+        with patch("bot.modules.crossref._mirrors_cache", None):
+            mirrors = _discover_mirrors()
+        self.assertEqual(mirrors, list(SCIHUB_FALLBACK_MIRRORS))
 
     def test_parses_elsevier_abstract_metadata(self):
         doi = "10.1016/j.test.2026.1"
